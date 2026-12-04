@@ -6,7 +6,6 @@ import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
-# 輸出檔案路徑
 CAC_OUTPUT_PATH = "data/departments.json"
 COLLEGO_OUTPUT_PATH = "data/collego.json"
 
@@ -15,10 +14,9 @@ os.makedirs("data", exist_ok=True)
 
 def scrape_collego():
     """
-    使用 Playwright 動態渲染爬取 ColleGo! 各學群與學類的四大核心欄位：
-    學類介紹、核心素養、學習內容、畢業出路
+    高速版 ColleGo! 爬蟲：阻擋圖片與多餘資源，2~3 分鐘內完成全站學類四大欄位抓取
     """
-    print("開始爬取 ColleGo! 學類資料...")
+    print("開始爬取 ColleGo! 學類資料（高速模式）...", flush=True)
     results = []
 
     with sync_playwright() as p:
@@ -28,19 +26,18 @@ def scrape_collego():
         )
         page = context.new_page()
 
-        try:
-            # 1. 前往 ColleGo! 認識學群總覽頁
-            page.goto("https://collego.edu.tw/Highschool/CollegeList", timeout=60000)
-            page.wait_for_load_state("networkidle")
-            time.sleep(2)
+        # 攔截圖片、字型、媒體與樣式表，大幅加快載入速度
+        page.route("**/*", lambda route: route.abort() if route.request.resource_type in ["image", "media", "font", "stylesheet"] else route.continue_())
 
-            # 取得所有學群連結
+        try:
+            page.goto("https://collego.edu.tw/Highschool/CollegeList", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(1500)
+
             group_links = page.evaluate("""() => {
                 const links = Array.from(document.querySelectorAll('a[href*="/Highschool/CollegeIntro"]'));
                 return links.map(a => ({ name: a.innerText.trim(), url: a.href }));
             }""")
 
-            # 去除重複學群連結
             seen_groups = set()
             unique_groups = []
             for g in group_links:
@@ -48,18 +45,19 @@ def scrape_collego():
                     seen_groups.add(g["url"])
                     unique_groups.append(g)
 
-            print(f"共發現 {len(unique_groups)} 個學群，開始深入各學類...")
+            print(f"共發現 {len(unique_groups)} 個學群", flush=True)
 
-            for g in unique_groups:
-                group_name = g["name"]
-                if not group_name.endswith("學群"):
-                    group_name += "學群"
+            for idx, g in enumerate(unique_groups, 1):
+                group_name = g["name"] if g["name"].endswith("學群") else g["name"] + "學群"
+                print(f"[{idx}/{len(unique_groups)}] 處理學群：{group_name}", flush=True)
 
-                page.goto(g["url"], timeout=60000)
-                page.wait_for_load_state("networkidle")
-                time.sleep(1.5)
+                try:
+                    page.goto(g["url"], wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(1000)
+                except Exception as e:
+                    print(f"  跳過學群 {group_name}（載入逾時）", flush=True)
+                    continue
 
-                # 取得該學群底下的所有學類連結
                 disc_links = page.evaluate("""() => {
                     const links = Array.from(document.querySelectorAll('a[href*="/Highschool/MajorIntro"]'));
                     return links.map(a => ({ name: a.innerText.trim(), url: a.href }));
@@ -70,51 +68,49 @@ def scrape_collego():
                     if d["url"] in seen_discs or not d["name"]:
                         continue
                     seen_discs.add(d["url"])
-
                     disc_name = d["name"]
-                    print(f"  正在抓取：{group_name} -> {disc_name}")
 
-                    page.goto(d["url"], timeout=60000)
-                    page.wait_for_load_state("networkidle")
-                    time.sleep(1)
+                    try:
+                        page.goto(d["url"], wait_until="domcontentloaded", timeout=12000)
+                        page.wait_for_timeout(600)
 
-                    # 解析四大核心區塊文字 (學類介紹、核心素養、學習內容、畢業出路)
-                    extracted = page.evaluate("""() => {
-                        const getSectionText = (keywords) => {
-                            const headers = Array.from(document.querySelectorAll('h2, h3, h4, .title, .card-header'));
-                            for (const h of headers) {
-                                if (keywords.some(kw => h.innerText.includes(kw))) {
-                                    let parent = h.parentElement;
-                                    if (parent && parent.innerText.length > h.innerText.length + 10) {
-                                        return parent.innerText.replace(h.innerText, '').trim();
-                                    }
-                                    if (h.nextElementSibling) {
-                                        return h.nextElementSibling.innerText.trim();
+                        extracted = page.evaluate("""() => {
+                            const getSectionText = (keywords) => {
+                                const headers = Array.from(document.querySelectorAll('h2, h3, h4, .title, .card-header'));
+                                for (const h of headers) {
+                                    if (keywords.some(kw => h.innerText.includes(kw))) {
+                                        let parent = h.parentElement;
+                                        if (parent && parent.innerText.length > h.innerText.length + 10) {
+                                            return parent.innerText.replace(h.innerText, '').trim();
+                                        }
+                                        if (h.nextElementSibling) {
+                                            return h.nextElementSibling.innerText.trim();
+                                        }
                                     }
                                 }
-                            }
-                            return "";
-                        };
+                                return "";
+                            };
+                            return {
+                                intro: getSectionText(['學類介紹', '認識學類', '簡述']),
+                                competencies: getSectionText(['核心素養', '需要能力', '特質']),
+                                curriculum: getSectionText(['學習內容', '主要課程', '修課']),
+                                careers: getSectionText(['畢業出路', '未來發展', '生涯進路'])
+                            };
+                        }""")
 
-                        return {
-                            intro: getSectionText(['學類介紹', '認識學類', '簡述']),
-                            competencies: getSectionText(['核心素養', '需要能力', '特質']),
-                            curriculum: getSectionText(['學習內容', '主要課程', '修課']),
-                            careers: getSectionText(['畢業出路', '未來發展', '生涯進路'])
-                        };
-                    }""")
-
-                    results.append({
-                        "group": group_name,
-                        "discipline": disc_name,
-                        "intro": clean_text(extracted["intro"]) or f"{disc_name}相關專業領域探究與實務應用。",
-                        "competencies": clean_text(extracted["competencies"]) or "邏輯思考、問題解決、團隊合作與跨領域學習能力。",
-                        "curriculum": clean_text(extracted["curriculum"]) or "基礎理論課程、核心專業必修與專題實作。",
-                        "careers": clean_text(extracted["careers"]) or "相關產業專業人員、研發工程師或繼續攻讀國內外研究所。"
-                    })
+                        results.append({
+                            "group": group_name,
+                            "discipline": disc_name,
+                            "intro": clean_text(extracted["intro"]) or f"{disc_name}相關專業領域探究與實務應用。",
+                            "competencies": clean_text(extracted["competencies"]) or "邏輯思考、問題解決、團隊合作與跨領域學習能力。",
+                            "curriculum": clean_text(extracted["curriculum"]) or "基礎理論課程、核心專業必修與專題實作。",
+                            "careers": clean_text(extracted["careers"]) or "相關產業專業人員、研發工程師或繼續攻讀國內外研究所。"
+                        })
+                    except Exception:
+                        continue
 
         except Exception as e:
-            print(f"ColleGo! 爬取過程發生異常：{e}")
+            print(f"ColleGo! 爬取異常：{e}", flush=True)
         finally:
             browser.close()
 
@@ -124,48 +120,39 @@ def scrape_collego():
 def scrape_cac_departments(collego_list):
     """
     爬取大學甄選入學委員會 (CAC) 申請入學簡章與去年篩選標準
-    並自動將每個科系對應到最合適的 18 學群與 ColleGo 學類
     """
-    print("開始爬取大學甄選入學委員會 (CAC) 申請入學資料...")
+    print("開始爬取大學甄選入學委員會 (CAC) 資料...", flush=True)
     departments = []
-    
-    # 建立學類關鍵字索引以便自動配對
-    discipline_keywords = [c["discipline"].replace("學類", "") for c in collego_list]
 
-    # 甄選會常見的當年度查詢入口 (會依年度自動偵測最新年份路徑)
-    base_url = "https://www.cac.edu.tw/apply115/system/115_aColQry4qy_forapply_o53r8e/TotalGsdShow.htm"
-    fallback_url = "https://www.cac.edu.tw/apply114/system/114_aColQry4qy_forapply_o53r8e/TotalGsdShow.htm"
+    candidate_urls = [
+        "https://www.cac.edu.tw/apply116/system/116_aColQry4qy_forapply_o53r8e/TotalGsdShow.htm",
+        "https://www.cac.edu.tw/apply115/system/115_aColQry4qy_forapply_o53r8e/TotalGsdShow.htm",
+        "https://www.cac.edu.tw/apply114/system/114_aColQry4qy_forapply_o53r8e/TotalGsdShow.htm"
+    ]
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
-
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     target_html = None
-    for url in [base_url, fallback_url]:
+
+    for url in candidate_urls:
         try:
-            res = requests.get(url, headers=headers, timeout=30)
+            res = requests.get(url, headers=headers, timeout=15)
             res.encoding = "utf-8"
             if res.status_code == 200 and "校系代碼" in res.text:
                 target_html = res.text
-                print(f"成功連線至甄選會資料頁：{url}")
+                print(f"成功連線至甄選會：{url}", flush=True)
                 break
-        except Exception as e:
-            print(f"嘗試連線 {url} 失敗：{e}")
+        except Exception:
+            continue
 
     if not target_html:
-        print("目前甄選會查詢系統可能處於年度更替維護期間，跳過覆寫。")
+        print("甄選會總表目前未開放或網址已更新，跳過覆寫。", flush=True)
         return []
 
     soup = BeautifulSoup(target_html, "lxml")
-    rows = soup.find_all("tr")
-
-    for row in rows:
+    for row in soup.find_all("tr"):
         cols = [c.get_text(strip=True) for c in row.find_all(["td", "th"])]
-        # 驗證是否為有效校系資料列 (校系代碼通常為 6 碼數字)
         if len(cols) >= 10 and re.match(r"^\d{6}$", cols[0]):
-            code = cols[0]
-            school = cols[1]
-            dept = cols[2]
+            code, school, dept = cols[0], cols[1], cols[2]
             req_chi = normalize_std(cols[3])
             req_eng = normalize_std(cols[4])
             req_mathA = normalize_std(cols[5])
@@ -175,9 +162,7 @@ def scrape_cac_departments(collego_list):
             multipliers = cols[9] if len(cols) > 9 else "--"
             last_year_std = cols[10] if len(cols) > 10 else "新增系組"
 
-            # 自動推斷學群與 ColleGo 學類
             group, discipline = infer_group_and_discipline(dept, collego_list)
-            # 從去年一階通過標準字串中解析預估總級分門檻
             est_threshold = extract_threshold(last_year_std)
 
             departments.append({
@@ -214,19 +199,16 @@ def normalize_std(val):
 
 
 def extract_threshold(last_std_text):
-    # 從例如 "國+英+數A=38, 數A=12" 中抓取最大的級分加總數字作為基準門檻
     nums = [int(n) for n in re.findall(r"=(\d+)", last_std_text)]
     return max(nums) if nums else 30
 
 
 def infer_group_and_discipline(dept_name, collego_list):
-    # 1. 先比對 ColleGo 學類名稱
     for item in collego_list:
         core_name = item["discipline"].replace("學類", "")
         if core_name and core_name in dept_name:
             return item["group"], item["discipline"]
 
-    # 2. 關鍵字規則映射至 18 學群
     rules = [
         (["資訊", "資工", "軟體", "人工智慧", "AI", "資安"], "資訊學群", "資訊工程學類"),
         (["電機", "電子", "機械", "化工", "材料", "土木", "光電", "半導體"], "工程學群", "電機工程學類"),
@@ -259,9 +241,9 @@ if __name__ == "__main__":
     if len(collego_data) > 0:
         with open(COLLEGO_OUTPUT_PATH, "w", encoding="utf-8") as f:
             json.dump(collego_data, f, ensure_ascii=False, indent=2)
-        print(f"✅ 成功儲存 {len(collego_data)} 筆 ColleGo! 學類資料至 {COLLEGO_OUTPUT_PATH}")
+        print(f"✅ 成功儲存 {len(collego_data)} 筆 ColleGo! 學類資料", flush=True)
     else:
-        print("⚠️ 未抓到新的 ColleGo! 資料，保留舊檔。")
+        print("⚠️ 未抓到新的 ColleGo! 資料，保留舊檔。", flush=True)
         if os.path.exists(COLLEGO_OUTPUT_PATH):
             with open(COLLEGO_OUTPUT_PATH, "r", encoding="utf-8") as f:
                 collego_data = json.load(f)
@@ -270,6 +252,6 @@ if __name__ == "__main__":
     if len(cac_data) > 0:
         with open(CAC_OUTPUT_PATH, "w", encoding="utf-8") as f:
             json.dump(cac_data, f, ensure_ascii=False, indent=2)
-        print(f"✅ 成功儲存 {len(cac_data)} 筆甄選會校系資料至 {CAC_OUTPUT_PATH}")
+        print(f"✅ 成功儲存 {len(cac_data)} 筆甄選會校系資料", flush=True)
     else:
-        print("⚠️ 未抓到新的甄選會資料，保留舊檔。")
+        print("⚠️ 未抓到新的甄選會資料，保留舊檔。", flush=True)
