@@ -1,0 +1,39 @@
+name: Weekly Uni Placement & ColleGo Scraper
+
+on:
+  schedule:
+    # 每週日台灣時間凌晨 03:00 自動執行 (UTC 週六 19:00)
+    - cron: '0 19 * * 6'
+  workflow_dispatch: # 允許在 GitHub 網頁上手動點擊按鈕立即執行一次
+
+permissions:
+  contents: write
+
+jobs:
+  run-scraper:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies & Playwright Chromium
+        run: |
+          pip install -r requirements.txt
+          playwright install chromium
+          playwright install-deps chromium
+
+      - name: Execute Scraper
+        run: python scraper.py
+
+      - name: Commit and push updated JSON data
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data/
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: auto-update CAC & ColleGo JSON data" && git push)
